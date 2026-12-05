@@ -676,6 +676,10 @@ export function InputBox({
   const [pendingSuggestion, setPendingSuggestion] = useState<string | null>(
     null,
   );
+  // Placeholder validation only applies to a template the user picked from
+  // the suggestion strip; manually typed literal text such as "[主题]" is
+  // valid prompt content.
+  const suggestionOriginRef = useRef(false);
   const builtinSlashCommands = useMemo<SlashCommandSuggestion[]>(
     () => [
       {
@@ -1450,20 +1454,23 @@ export function InputBox({
         reportUploadLimitViolations(uploadValidation.violations);
         return Promise.reject(new Error("Attachment limits exceeded."));
       }
-      const placeholder = findSuggestionTemplatePlaceholder(message.text);
-      if (placeholder) {
-        toast.warning(t.inputBox.suggestionPlaceholderRequired);
-        requestAnimationFrame(() => {
-          const textarea = textareaRef.current;
-          if (!textarea) {
-            return;
-          }
-          textarea.focus();
-          textarea.setSelectionRange(placeholder.start, placeholder.end);
-        });
-        return Promise.reject(
-          new Error("Suggestion template placeholder is unresolved."),
-        );
+      if (suggestionOriginRef.current) {
+        const placeholder = findSuggestionTemplatePlaceholder(message.text);
+        if (placeholder) {
+          toast.warning(t.inputBox.suggestionPlaceholderRequired);
+          requestAnimationFrame(() => {
+            const textarea = textareaRef.current;
+            if (!textarea) {
+              return;
+            }
+            textarea.focus();
+            textarea.setSelectionRange(placeholder.start, placeholder.end);
+          });
+          return Promise.reject(
+            new Error("Suggestion template placeholder is unresolved."),
+          );
+        }
+        suggestionOriginRef.current = false;
       }
       promptHistoryIndexRef.current = null;
       promptHistoryDraftRef.current = "";
@@ -1874,6 +1881,7 @@ export function InputBox({
         setConfirmOpen(true);
         return;
       }
+      suggestionOriginRef.current = true;
       textInput.setInput(suggestion);
       setFollowupsHidden(true);
       setTimeout(() => requestFormSubmit(), 0);
@@ -1886,6 +1894,7 @@ export function InputBox({
       setConfirmOpen(false);
       return;
     }
+    suggestionOriginRef.current = true;
     textInput.setInput(pendingSuggestion);
     setFollowupsHidden(true);
     setConfirmOpen(false);
@@ -1902,6 +1911,7 @@ export function InputBox({
     const next = current
       ? `${current}\n${pendingSuggestion}`
       : pendingSuggestion;
+    suggestionOriginRef.current = true;
     textInput.setInput(next);
     setFollowupsHidden(true);
     setConfirmOpen(false);
