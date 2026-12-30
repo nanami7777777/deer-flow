@@ -139,12 +139,16 @@ async def test_single_edit_rejects_version_changed_by_lock_holder(batch_file, mo
     read_state = await _batch_test_graph([("read_file", {})]).ainvoke(state, context=context)
     reads.reset_mock()
 
-    lock = tools.get_file_operation_lock(LocalSandbox(state["sandbox"]["sandbox_id"]), str(target))
+    lock = tools.get_file_operation_lock(
+        LocalSandbox(state["sandbox"]["sandbox_id"]),
+        str(target),
+        thread_id="batch-test",
+    )
     editor_at_lock = threading.Event()
     get_lock = tools.get_file_operation_lock
 
-    def observe_editor(sandbox, path):
-        actual_lock = get_lock(sandbox, path)
+    def observe_editor(sandbox, path, thread_id=None):
+        actual_lock = get_lock(sandbox, path, thread_id=thread_id)
         assert actual_lock is lock
         editor_at_lock.set()
         return actual_lock
@@ -167,6 +171,71 @@ async def test_single_edit_rejects_version_changed_by_lock_holder(batch_file, mo
     writes.assert_not_called()
     reads.assert_called_once()
     assert target.read_bytes() == changed
+
+
+def test_skill_scoped_sandboxes_share_thread_lock(batch_file, monkeypatch):
+    """#10123: a skill view must share the thread's lock, not use its sandbox id.
+
+    test_single_edit_rejects_version_changed_by_lock_holder uses one sandbox id
+    and checks the lock holder behavior; it cannot cover two skill views with
+    different sandbox ids over the same thread files.
+    """
+    from types import SimpleNamespace
+
+    from deerflow.config.paths import SkillSandboxScope
+    from deerflow.sandbox import file_operation_lock, tools
+    from deerflow.sandbox.identity import SKILL_SANDBOX_SCOPE_KEY
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox
+
+    target, _, _, _ = batch_file
+    target.write_bytes(b"anchor\n")
+    sandboxes = {
+        "local:user:research": LocalSandbox("local:user:research"),
+        "local:user:writer": LocalSandbox("local:user:writer"),
+    }
+    scopes = {
+        "local:user:research": SkillSandboxScope("batch-test", {"research"}),
+        "local:user:writer": SkillSandboxScope("batch-test", {"writer"}),
+    }
+    captured: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        tools,
+        "ensure_sandbox_initialized",
+        lambda runtime: sandboxes[runtime.state["sandbox"]["sandbox_id"]],
+    )
+
+    def record_lock(sandbox, path, thread_id=None):
+        captured.append(file_operation_lock.get_file_operation_lock_key(sandbox, path, thread_id=thread_id))
+        return file_operation_lock.get_file_operation_lock(sandbox, path, thread_id=thread_id)
+
+    monkeypatch.setattr(tools, "get_file_operation_lock", record_lock)
+
+    for sandbox_id, scope in scopes.items():
+        target.write_bytes(b"anchor\n")
+        runtime = SimpleNamespace(
+            state={
+                "sandbox": {"sandbox_id": sandbox_id},
+                "thread_data": {
+                    "workspace_path": str(target.parent),
+                    "uploads_path": str(target.parent),
+                    "outputs_path": str(target.parent),
+                },
+            },
+            context={"thread_id": "batch-test", SKILL_SANDBOX_SCOPE_KEY: scope},
+        )
+        result = tools.str_replace_tool.func(
+            runtime=runtime,
+            path=TEST_PATH,
+            old_str="anchor",
+            new_str="edited",
+        )
+        assert result == "OK"
+
+    assert len(captured) == 2
+    assert captured[0] == captured[1]
+    assert captured[0][0] == "batch-test"
+    assert target.read_bytes() == b"edited\n"
 
 
 def test_single_edit_keeps_an_injected_reader_for_preflight(batch_file):

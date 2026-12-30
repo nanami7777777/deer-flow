@@ -33,7 +33,7 @@ from deerflow.authz.sandbox_authz import (
     safe_app_config_async,
 )
 from deerflow.config import get_app_config
-from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, thread_id_from_directory
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, sandbox_data_thread_id, thread_id_from_directory
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
 from deerflow.runtime.user_context import resolve_runtime_owner, resolve_runtime_user_id, runtime_authorization_context
@@ -2309,6 +2309,12 @@ def _resolve_runtime_thread_id(runtime: Runtime) -> str | None:
     return sandbox_thread_id(thread_id, runtime.context or {})
 
 
+def _file_operation_lock_thread_id(runtime: Runtime) -> str | None:
+    """Return the shared data thread that owns the files being edited."""
+    thread_id = _resolve_runtime_thread_id(runtime)
+    return sandbox_data_thread_id(thread_id) if thread_id is not None else None
+
+
 def _deferred_skill_view(runtime: Runtime) -> DeferredSkillView | None:
     view = (runtime.context or {}).get(DEFERRED_SKILL_VIEW_KEY)
     if not isinstance(view, DeferredSkillView):
@@ -3919,7 +3925,8 @@ def write_file_tool(
             if not _is_custom_mount_path(path):
                 path = _resolve_and_validate_user_data_path(path, thread_data)
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
-        with get_file_operation_lock(sandbox, path):
+        lock_thread_id = _file_operation_lock_thread_id(runtime)
+        with get_file_operation_lock(sandbox, path, thread_id=lock_thread_id):
             sandbox.write_file(path, content, append)
         return "OK"
     except SandboxCapacityExceededError as e:
@@ -4316,7 +4323,8 @@ def str_replace_tool(
             if not _is_custom_mount_path(path):
                 path = _resolve_and_validate_user_data_path(path, thread_data)
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
-        with get_file_operation_lock(sandbox, path):
+        lock_thread_id = _file_operation_lock_thread_id(runtime)
+        with get_file_operation_lock(sandbox, path, thread_id=lock_thread_id):
             try:
                 content = sandbox.read_file(path)
             except (OSError, UnicodeDecodeError) as exc:
