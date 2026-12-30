@@ -204,7 +204,9 @@ class AioSandbox(Sandbox):
             direct_client = httpx.Client(timeout=600, follow_redirects=True, trust_env=False)
             self._client = AioSandboxClient(**client_kwargs, httpx_client=direct_client)
         self._home_dir = home_dir
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # client lifetime; file API calls and close
+        # Legacy default shell session: execute_command, list_dir, find-based glob.
+        self._shell_lock = threading.Lock()
         self._scope_registry_lock = threading.Lock()
         self._scoped_shell_sessions: dict[str, _ScopedShellSession] = {}
         self._recovery_session_id: str | None = None
@@ -330,7 +332,7 @@ class AioSandbox(Sandbox):
                         self._command_scopes.release(scope_id)
                         self._scoped_shell_sessions.pop(scope_id)
 
-        with self._lock:
+        with self._shell_lock, self._lock:
             if cleanup_sessions and self._recovery_session_id is not None and self._client is not None:
                 self._cleanup_session_best_effort(
                     self._client,
@@ -568,7 +570,7 @@ class AioSandbox(Sandbox):
         is fenced, all later shell-backed operations must target an explicit
         recovery session instead of re-entering the implicit shell.
 
-        Caller must hold ``self._lock``.
+        Caller must hold ``self._shell_lock``.
         """
         if (self._default_shell_corrupted or self._default_shell_stopped) and self._recovery_session_id is None:
             self._recovery_session_id = self._create_shell_session(client)
@@ -1053,7 +1055,7 @@ class AioSandbox(Sandbox):
     # Directory-operation deadline for ``list_dir`` (#5644). ``list_dir`` is an
     # independent operation, not a shell command: it must not inherit
     # ``bash_command_timeout`` (600s default), or a wedged ``find`` holds
-    # ``self._lock`` for the full SDK budget. 60s is far above a real
+    # ``self._shell_lock`` for the full SDK budget. 60s is far above a real
     # ``max_depth=2`` traversal and far below the SDK's 600s, and stays a
     # private constant rather than new operator config.
     _LIST_DIR_TIMEOUT_SECONDS = 60.0
@@ -1087,12 +1089,13 @@ class AioSandbox(Sandbox):
     ) -> str:
         """Execute a shell command in the sandbox.
 
-        Uses a lock to serialize unscoped requests. The AIO sandbox container's
-        implicit persistent shell corrupts when hit with concurrent
-        ``exec_command`` calls (returning ``ErrorObservation`` instead of real
-        output). If corruption is detected despite the lock (e.g. multiple
-        processes sharing a sandbox), the replacement session is promoted for
-        subsequent calls rather than returning to the corrupted implicit one.
+        Uses the legacy shell lock to serialize unscoped requests. The AIO
+        sandbox container's implicit persistent shell corrupts when hit with
+        concurrent ``exec_command`` calls (returning ``ErrorObservation`` instead
+        of real output). If corruption is detected despite the legacy shell lock
+        (e.g. multiple processes sharing a sandbox), the replacement session is
+        promoted for subsequent calls rather than returning to the corrupted
+        implicit one.
 
         Args:
             command: The command to execute.
@@ -1121,7 +1124,7 @@ class AioSandbox(Sandbox):
         effective_timeout = self._effective_command_timeout(timeout)
         if env:
             return self._execute_with_env(command, env, effective_timeout)
-        with command_lock(self._lock, current_command_scope(self)):
+        with command_lock(self._shell_lock, current_command_scope(self)):
             try:
                 client = self._client
                 if getattr(self, "_closed", False) or client is None:
@@ -1370,9 +1373,9 @@ class AioSandbox(Sandbox):
         scope = current_command_scope(self)
         # Scoped callers already hold their registered execution lock, which
         # close() and release_command_scope() drain before detaching the client.
-        # Unscoped calls retain the shared lock for that lifecycle guarantee.
+        # Unscoped calls retain the legacy shell lock for that lifecycle guarantee.
         with (
-            nullcontext() if scope_lock_held else command_lock(self._lock, scope),
+            nullcontext() if scope_lock_held else command_lock(self._shell_lock, scope),
             nullcontext() if scope_lock_held else command_lock(self._bash_slots, scope),
         ):
             for attempt in range(2):
@@ -1457,7 +1460,7 @@ class AioSandbox(Sandbox):
             # /v1/file/read turns every line ending into "\n", so str_replace
             # wrote a CRLF file back as LF, and its line ranges also end at a
             # bare "\r", \f and Unicode separators. The download route returns
-            # the stored bytes. No self._lock: it would make a read wait for a
+            # the stored bytes. No shell lock: it would make a read wait for a
             # running shell command, and a read cut off by close() still ends
             # in an error result below.
             with self._client.file.with_raw_response.download_file(path=path) as response:
@@ -1556,7 +1559,7 @@ class AioSandbox(Sandbox):
         resolved = path
         user_data = is_user_data_path(resolved)
         timeout = self._LIST_DIR_TIMEOUT_SECONDS
-        with self._lock:
+        with self._shell_lock:
             client = self._client
             session_id: str | None = None
             try:
@@ -1757,7 +1760,7 @@ class AioSandbox(Sandbox):
         # an exact fit from a truncated search without relying on SIGPIPE.
         candidate_budget = max(max_results * 4, max_results + 50)
         head_lines = candidate_budget + 1
-        with self._lock:
+        with self._shell_lock:
             client = self._client
             session_id: str | None = None
             try:

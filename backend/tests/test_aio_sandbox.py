@@ -708,8 +708,8 @@ class TestShellFailureRecovery:
         assert sandbox._default_shell_corrupted is True
         assert sandbox._recovery_session_id is None
 
-        assert sandbox._lock.acquire(blocking=False) is True
-        sandbox._lock.release()
+        assert sandbox._shell_lock.acquire(blocking=False) is True
+        sandbox._shell_lock.release()
 
     def test_transport_timeout_invalidates_default_recovery_session_without_replay(self, sandbox):
         cleaned_ids = []
@@ -2077,23 +2077,23 @@ class TestBashExecUnsupportedFailFast:
 
 
 class TestListDirSerialization:
-    """Verify that list_dir also acquires the lock."""
+    """Verify that list_dir also acquires the legacy shell lock."""
 
     def test_list_dir_uses_lock(self, sandbox):
-        """list_dir should hold the lock during execution."""
+        """list_dir should hold the shell lock during execution."""
         lock_was_held = []
 
         original_exec = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(output="/a\n/b\n\n__DF_FIND_STATUS__:0\n", exit_code=0)))
 
         def tracking_exec(command, **kwargs):
-            lock_was_held.append(sandbox._lock.locked())
+            lock_was_held.append(sandbox._shell_lock.locked())
             return original_exec(command, **kwargs)
 
         sandbox._client.shell.exec_command = tracking_exec
 
         result = sandbox.list_dir("/test")
         assert result == ["/a", "/b"]
-        assert lock_was_held == [True], "list_dir must hold the lock during exec_command"
+        assert lock_was_held == [True], "list_dir must hold the shell lock during exec_command"
 
     def test_list_dir_raises_when_exec_fails(self, sandbox):
         sandbox._client.shell.exec_command = MagicMock(side_effect=RuntimeError("sandbox down"))
@@ -2261,7 +2261,7 @@ class TestListDirSerialization:
 class TestListDirTimeout:
     """list_dir owns a directory-operation deadline, independent of bash_command_timeout (#5644).
 
-    ``list_dir`` shells out to ``find`` while holding ``self._lock``, on whichever
+    ``list_dir`` shells out to ``find`` while holding ``self._shell_lock``, on whichever
     shell generation #5634 selects: the implicit persistent session, or the
     explicit recovery session once the implicit one has been fenced. Before this
     contract it sent only the SDK's 600s ``no_change_timeout`` and used the SDK
@@ -2314,8 +2314,8 @@ class TestListDirTimeout:
         assert "unknown" in str(exc.value)
         assert len(calls) == 1, "an ambiguous list_dir outcome must never be replayed"
         assert sandbox._default_shell_corrupted is True
-        assert sandbox._lock.acquire(blocking=False) is True, "list_dir must release the lock after a transport timeout"
-        sandbox._lock.release()
+        assert sandbox._shell_lock.acquire(blocking=False) is True, "list_dir must release the shell lock after a transport timeout"
+        sandbox._shell_lock.release()
 
     def test_list_dir_transport_timeout_fences_targeted_recovery_session(self, sandbox):
         """An ambiguous list_dir on the recovery session must drop that generation, not keep it."""
@@ -2364,8 +2364,8 @@ class TestListDirTimeout:
         assert sandbox._default_shell_corrupted is True
         assert sandbox._recovery_session_id == "recovery-session"
         sandbox._client.shell.cleanup_session.assert_not_called()
-        assert sandbox._lock.acquire(blocking=False) is True
-        sandbox._lock.release()
+        assert sandbox._shell_lock.acquire(blocking=False) is True
+        sandbox._shell_lock.release()
 
     def test_list_dir_partial_output_with_hard_timeout_is_not_a_listing(self, sandbox):
         """Partial find stdout under hard_timeout must never be returned as a complete listing."""
@@ -2847,8 +2847,8 @@ class TestReadFile:
         routes.files["/mnt/user-data/workspace/f.txt"] = b"ok"
         results: list[str] = []
 
-        with sandbox._lock:
-            # A read that waited for the lock would park here; fail instead of hanging.
+        with sandbox._shell_lock:
+            # A read that waited for the shell lock would park here; fail instead of hanging.
             reader = threading.Thread(target=lambda: results.append(sandbox.read_file("/mnt/user-data/workspace/f.txt")), daemon=True)
             reader.start()
             reader.join(timeout=10)
@@ -3147,6 +3147,60 @@ def test_str_replace_on_aio_edits_a_file_whose_error_prefix_is_not_at_the_start(
 
     assert result == "OK"
     assert routes.files[_AIO_PATH] == b"log\nError: disk ok\nretry\n"
+
+
+class TestFileApiConcurrency:
+    """File API calls use the client lock, not the legacy shell lock (#10122)."""
+
+    def test_write_file_does_not_wait_for_a_running_shell_command(self, aio_files):
+        """The existing read_file lock test covers a lock-free read; this covers
+        the write_file client lock against the legacy shell lock."""
+        sandbox, routes = aio_files
+        shell_started = threading.Event()
+        release_shell = threading.Event()
+        shell_outcomes: list[object] = []
+        write_outcomes: list[object] = []
+
+        def blocking_exec(command, **kwargs):
+            shell_started.set()
+            assert release_shell.wait(timeout=10)
+            return SimpleNamespace(data=SimpleNamespace(output="done", exit_code=0, status="completed"))
+
+        sandbox._client.shell.exec_command = blocking_exec
+
+        def run_shell():
+            try:
+                shell_outcomes.append(sandbox.execute_command("sleep 5", timeout=10))
+            except BaseException as error:
+                shell_outcomes.append(error)
+
+        def run_write():
+            try:
+                sandbox.write_file("/mnt/user-data/workspace/f.txt", "written")
+                write_outcomes.append("ok")
+            except BaseException as error:
+                write_outcomes.append(error)
+
+        shell_thread = threading.Thread(target=run_shell, daemon=True)
+        write_thread = threading.Thread(target=run_write, daemon=True)
+        write_started = False
+        shell_thread.start()
+        try:
+            assert shell_started.wait(timeout=10)
+            write_thread.start()
+            write_started = True
+            write_thread.join(timeout=5)
+            write_finished = not write_thread.is_alive()
+        finally:
+            release_shell.set()
+            shell_thread.join(timeout=10)
+            if write_started:
+                write_thread.join(timeout=10)
+
+        assert write_finished
+        assert write_outcomes == ["ok"]
+        assert routes.files["/mnt/user-data/workspace/f.txt"] == b"written"
+        assert shell_outcomes == ["done"]
 
 
 class TestOversizedFileGate:

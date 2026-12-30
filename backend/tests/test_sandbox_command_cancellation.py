@@ -211,7 +211,7 @@ def test_aio_cancel_uses_separate_control_without_replaying_or_killing_shared_sh
 @pytest.mark.asyncio
 async def test_cancelled_aio_waiter_never_starts_or_interrupts_another_scope(monkeypatch):
     sandbox, shell = _aio(monkeypatch)
-    sandbox._lock.acquire()
+    sandbox._shell_lock.acquire()
     try:
 
         async def waiter():
@@ -226,7 +226,7 @@ async def test_cancelled_aio_waiter_never_starts_or_interrupts_another_scope(mon
         assert shell.calls == 0
         assert shell.killed == []
     finally:
-        sandbox._lock.release()
+        sandbox._shell_lock.release()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")

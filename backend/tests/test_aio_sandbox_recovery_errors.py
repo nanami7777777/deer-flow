@@ -43,8 +43,8 @@ def test_list_dir_transport_failure_fences_before_cleanup_and_recovers(sandbox, 
     assert client.shell.exec_command.call_count == 1
     assert sandbox._default_shell_corrupted
     assert sandbox._recovery_session_id is None
-    assert sandbox._lock.acquire(blocking=False)
-    sandbox._lock.release()
+    assert sandbox._shell_lock.acquire(blocking=False)
+    sandbox._shell_lock.release()
     if session_id:
         assert cleanup_states == [(None, True)]
         client.shell.cleanup_session.assert_called_once_with(session_id, request_options={"timeout_in_seconds": 5, "max_retries": 0})
@@ -193,7 +193,7 @@ def test_request_fails_once_and_reports_client_outside_io_lock(sdk_client, invok
         return httpx.Response(503, text="upstream unavailable")
 
     def report(client, evidence):
-        reports.append((client, evidence, client._lock.locked()))
+        reports.append((client, evidence, client._lock.locked(), client._shell_lock.locked()))
 
     sandbox = sdk_client(handle, report)
     if raises:
@@ -205,7 +205,7 @@ def test_request_fails_once_and_reports_client_outside_io_lock(sdk_client, invok
         if path == "/v1/shell/exec":
             assert "unknown" in result
     assert requests == [path]
-    assert reports == [(sandbox, SandboxFailureEvidence.SUSPECT, False)]
+    assert reports == [(sandbox, SandboxFailureEvidence.SUSPECT, False, False)]
 
 
 @pytest.mark.parametrize("status", [403, 404])
